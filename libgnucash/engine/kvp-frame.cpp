@@ -66,18 +66,17 @@ KvpFrameImpl::~KvpFrameImpl() noexcept
 KvpFrame *
 KvpFrame::get_child_frame_or_nullptr (Path const & path) noexcept
 {
-    if (!path.size ())
-        return this;
-    auto key = path.front ();
-    auto map_iter = m_valuemap.find (key.c_str ());
-    if (map_iter == m_valuemap.end ())
-        return nullptr;
-    auto child = map_iter->second->get <KvpFrame *> ();
-    if (!child)
-        return nullptr;
-    Path send;
-    std::copy (path.begin () + 1, path.end (), std::back_inserter (send));
-    return child->get_child_frame_or_nullptr (send);
+    KvpFrame* frame = this;
+    for (auto const & key : path)
+    {
+        auto map_iter = frame->m_valuemap.find (key.c_str ());
+        if (map_iter == frame->m_valuemap.end ())
+            return nullptr;
+        frame = map_iter->second->get <KvpFrame *> ();
+        if (!frame)
+            return nullptr;
+    }
+    return frame;
 }
 
 KvpFrame *
@@ -141,17 +140,21 @@ KvpFrameImpl::set_path (Path path, KvpValue* value) noexcept
 }
 
 KvpValue *
-KvpFrameImpl::get_slot (Path path) noexcept
+KvpFrameImpl::get_slot (Path const& path) noexcept
 {
-    auto key = path.back();
-    path.pop_back();
-    auto target = get_child_frame_or_nullptr (path);
-    if (!target)
-        return nullptr;
-    auto spot = target->m_valuemap.find (key.c_str ());
-    if (spot != target->m_valuemap.end ())
-        return spot->second;
-    return nullptr;
+    KvpFrame* frame = this;
+    KvpValue* value = nullptr;
+    for (auto const& key : path)
+    {
+        if (!frame)
+            return nullptr;
+        auto spot = frame->m_valuemap.find (key.c_str ());
+        if (spot == frame->m_valuemap.end ())
+            return nullptr;
+        value = spot->second;
+        frame = value->get<KvpFrame*> ();
+    }
+    return value;
 }
 
 std::string
