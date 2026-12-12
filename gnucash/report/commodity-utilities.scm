@@ -32,6 +32,29 @@
 (use-modules (srfi srfi-26))
 (use-modules (ice-9 match))
 
+;; The exchange-rate and price-list computations live in C++
+;; (libgnucash/engine/gnc-commodity-utils.cpp); the functions below are
+;; thin adapters that keep the historical Scheme interface.
+
+;; All the accounts of the current book, which is what the exchange-rate
+;; functions scan.
+(define (all-accounts)
+  (gnc-account-get-descendants-sorted (gnc-get-current-root-account)))
+
+;; The C++ returns a list of (commodity amount value) triples of exact
+;; numbers. Callers of the Scheme interface expect a "return-list", an
+;; alist from commodity to a pair of value-collectors, one for the amount
+;; and one for the value.
+(define (return-list<-triples triples)
+  (define (collector n)
+    (let ((c (gnc:make-value-collector)))
+      (c 'add n)
+      c))
+  (map (match-lambda
+         ((comm amount value)
+          (list comm (cons (collector amount) (collector value)))))
+       triples))
+
 (export gnc:get-match-commodity-splits)
 (export gnc:get-match-commodity-splits-sorted)
 (export gnc:get-all-commodity-splits )
@@ -89,7 +112,6 @@
   (gnc:get-match-commodity-splits currency-accounts end-date #f))
 
 
-
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Functions to create some list of prices from data in transactions.
 
@@ -121,75 +143,8 @@
 
 (define (gnc:get-commodity-totalavg-prices
          currency-accounts end-date price-commodity report-currency)
-  (gnc:get-commodity-totalavg-prices-internal
-   currency-accounts end-date price-commodity report-currency
-   (gnc:get-match-commodity-splits-sorted
-    currency-accounts end-date price-commodity)
-   #f))
-
-(define (gnc:get-commodity-totalavg-prices-internal
-         currency-accounts end-date price-commodity report-currency commodity-splits
-         hide-warnings?)
-  (let loop ((tot-foreign 0)
-             (tot-domestic 0)
-             (commodity-splits commodity-splits)
-             (result '()))
-    (if (null? commodity-splits)
-        (reverse! result)
-        (let* ((a (car commodity-splits))
-               (share-amt (abs (xaccSplitGetAmount a)))
-               (value-amt (abs (xaccSplitGetValue a)))
-               (txn-comm (xaccTransGetCurrency (xaccSplitGetParent a)))
-               (acc-comm (xaccAccountGetCommodity (xaccSplitGetAccount a)))
-               (txn-date (xaccTransGetDate (xaccSplitGetParent a))))
-          (cond
-           ((or (zero? share-amt) (zero? value-amt))
-            (loop tot-foreign
-                  tot-domestic
-                  (cdr commodity-splits)
-                  result))
-
-           ((gnc-commodity-equiv acc-comm report-currency)
-            (let ((new-foreign (+ tot-foreign value-amt))
-                  (new-domestic (+ tot-domestic share-amt)))
-              (loop new-foreign
-                    new-domestic
-                    (cdr commodity-splits)
-                    (cons (list txn-date (/ new-domestic new-foreign)) result))))
-
-           ((gnc-commodity-equiv txn-comm report-currency)
-            (let ((new-foreign (+ tot-foreign share-amt))
-                  (new-domestic (+ tot-domestic value-amt)))
-              (loop new-foreign
-                    new-domestic
-                    (cdr commodity-splits)
-                    (cons (list txn-date (/ new-domestic new-foreign)) result))))
-
-           ((gnc:exchange-by-euro-numeric txn-comm value-amt report-currency txn-date)
-            => (lambda (amt)
-                 (let ((new-foreign (+ tot-foreign share-amt))
-                       (new-domestic (+ tot-domestic (gnc:gnc-monetary-amount amt))))
-                   (loop new-foreign
-                         new-domestic
-                         (cdr commodity-splits)
-                         (cons (list txn-date (/ new-domestic new-foreign)) result)))))
-
-           (else
-            (unless hide-warnings?
-              (warn "gnc:get-commodity-totalavg-prices: "
-                    "Sorry, currency exchange not yet implemented:"
-                    (gnc:monetary->string
-                     (gnc:make-gnc-monetary txn-comm value-amt))
-                    " (buying "
-                    (gnc:monetary->string
-                     (gnc:make-gnc-monetary price-commodity share-amt))
-                    ") =? "
-                    (gnc:monetary->string
-                     (gnc:make-gnc-monetary report-currency 0))))
-            (loop tot-foreign
-                  tot-domestic
-                  (cdr commodity-splits)
-                  result)))))))
+  (gnc-get-commodity-totalavg-prices
+   currency-accounts end-date price-commodity report-currency #f))
 
 
 ;; Create a list of prices for all commodities in 'commodity-list',
@@ -200,26 +155,13 @@
 (define* (gnc:get-commoditylist-totalavg-prices
           commodity-list report-currency end-date
           start-percent delta-percent #:key hide-warnings?)
-  (let* ((currency-accounts
-          (gnc-account-get-descendants-sorted (gnc-get-current-root-account)))
-         (interesting-splits (gnc:get-match-commodity-splits-sorted currency-accounts end-date #f))
-         (commodity-list (delete-duplicates commodity-list))
-         (work-to-do (length commodity-list)))
-    (map
-     (lambda (c work-done)
-       (define (split-has-commodity? s)
-         (or (gnc-commodity-equiv c (xaccTransGetCurrency (xaccSplitGetParent s)))
-             (gnc-commodity-equiv c (xaccAccountGetCommodity (xaccSplitGetAccount s)))))
-       (if start-percent
-           (gnc:report-percent-done
-            (+ start-percent (* delta-percent (/ work-done work-to-do)))))
-       (cons c
-             (gnc:get-commodity-totalavg-prices-internal
-              currency-accounts end-date c report-currency
-              (filter split-has-commodity? interesting-splits)
-              hide-warnings?)))
-     commodity-list
-     (iota work-to-do))))
+  (gnc-get-commoditylist-totalavg-prices
+   (all-accounts) commodity-list report-currency end-date
+   (and hide-warnings? #t)
+   (and start-percent
+        (lambda (fraction)
+          (gnc:report-percent-done
+           (+ start-percent (* delta-percent fraction)))))))
 
 ;; Get the instantaneous prices for the 'price-commodity', measured in
 ;; amounts of the 'report-currency'. The prices are taken from all
@@ -229,65 +171,15 @@
 ;; <gnc:numeric*> 'price' was valid.
 (define (gnc:get-commodity-inst-prices
          currency-accounts end-date price-commodity report-currency)
-  ;; go through all splits; convert all splits into a price.
-  (let loop ((result '())
-             (commodity-splits (gnc:get-match-commodity-splits-sorted
-                                currency-accounts end-date price-commodity)))
-    (if (null? commodity-splits)
-        (reverse! result)
-        (let* ((a (car commodity-splits))
-               (txn-comm (xaccTransGetCurrency (xaccSplitGetParent a)))
-               (acc-comm (xaccAccountGetCommodity (xaccSplitGetAccount a)))
-               (share-amt (abs (xaccSplitGetAmount a)))
-               (value-amt (abs (xaccSplitGetValue a)))
-               (txn-date (xaccTransGetDate (xaccSplitGetParent a))))
-          (cond
-           ((or (zero? share-amt) (zero? value-amt))
-            (loop result
-                  (cdr commodity-splits)))
-
-           ((gnc-commodity-equiv acc-comm report-currency)
-            (loop (cons (list txn-date (/ share-amt value-amt)) result)
-                  (cdr commodity-splits)))
-
-           ((gnc-commodity-equiv txn-comm report-currency)
-            (loop (cons (list txn-date (/ value-amt share-amt)) result)
-                  (cdr commodity-splits)))
-
-           ((gnc:exchange-by-euro-numeric txn-comm value-amt report-currency txn-date)
-            => (lambda (amt)
-                 (loop (cons (list txn-date (/ (gnc:gnc-monetary-amount amt) share-amt))
-                             result)
-                       (cdr commodity-splits))))
-
-           (else
-            (warn "get-commodity-inst-prices: "
-                  "Sorry, currency exchange not yet implemented:"
-                  (gnc:monetary->string
-                   (gnc:make-gnc-monetary txn-comm value-amt))
-                  " (buying "
-                  (gnc:monetary->string
-                   (gnc:make-gnc-monetary price-commodity share-amt))
-                  ") =? "
-                  (gnc:monetary->string
-                   (gnc:make-gnc-monetary report-currency 0)))
-            (loop result
-                  (cdr commodity-splits))))))))
+  (gnc-get-commodity-inst-prices
+   currency-accounts end-date price-commodity report-currency))
 
 ;; Find the price in 'pricelist' that's nearest to 'date'. The
 ;; pricelist comes from
 ;; e.g. gnc:get-commodity-totalavg-prices. Returns a <gnc-numeric> or,
 ;; if pricelist was empty, #f.
 (define (gnc:pricelist-price-find-nearest pricelist date)
-  (let lp ((pricelist pricelist))
-    (match pricelist
-      (() #f)
-      (((date price)) price)
-      (((date1 price1) (date2 price2) . rest)
-       (cond
-        ((< date2 date) (lp (cdr pricelist)))
-        ((< (- date date1) (- date2 date)) price1)
-        (else price2))))))
+  (gnc-pricelist-price-find-nearest pricelist date))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Functions to get one price at a given time (i.e. not time-variant).
@@ -311,119 +203,17 @@
 ;; resulting alist can immediately be plugged into gnc:make-exchange-alist.
 
 (define* (gnc:resolve-unknown-comm sumlist report-commodity #:key hide-warnings?)
-  ;; reportlist contains all known transactions with the
-  ;; report-commodity, and now the transactions with unknown
-  ;; currencies should be added to that list (with an appropriate
-  ;; exchange rate).
-
-  ;; Helper function to calculate (a*b)/c and create the new pair of
-  ;; numeric-collectors, where [abc] are numeric-collectors. See the
-  ;; real variable names below.
-  (define (make-newrate unknown-coll un->known-coll known-pair)
-    (let ((a (gnc:make-value-collector))
-          (b (gnc:make-value-collector))
-          (c ((caadr known-pair) 'total #f)))
-      (a 'add (unknown-coll 'total #f))
-      (unless (zero? c)
-        (b 'add (/ (* (un->known-coll 'total #f)
-                      ((cdadr known-pair) 'total #f))
-                   c)))
-      (cons a b)))
-
-  ;; Go through sumlist.
-  (let loop ((sumlist sumlist)
-             (reportlist (cadr (assoc report-commodity sumlist))))
-    (cond
-     ((null? sumlist) reportlist)
-
-     ((gnc-commodity-equiv (caar sumlist) report-commodity)
-      (loop (cdr sumlist) reportlist))
-
-     (else
-      (let innerloop ((pairs (cadr (car sumlist)))
-                      (reportlist reportlist))
-        (cond
-         ((null? pairs)
-          (loop (cdr sumlist) reportlist))
-
-         ;; Check whether by any accident the report-commodity appears
-         ;; here.  Huh, the report-currency showed up on the wrong
-         ;; side -- we will just add it to the reportlist on the right
-         ;; side.
-         ((gnc-commodity-equiv (caar pairs) report-commodity)
-          (innerloop (cdr pairs)
-                     (cons (list (caar sumlist)
-                                 (cons (cdadr (car pairs)) (caadr (car pairs))))
-                           reportlist)))
-
-         (else
-          ;; pair-{a,b}: Try to find either the currency of (car
-          ;; sumlist) or of pair in reportlist.
-          (let* ((pair (car pairs))
-                 (pair-a (or (assoc (car (car sumlist)) reportlist)
-                             ;; Find the (car sumlist)'s currency in reportlist
-                             ;; Or try whether that's an Euro currency.
-                             (let ((euro-monetary
-                                    (gnc:exchange-by-euro
-                                     (gnc:make-gnc-monetary
-                                      (car (car sumlist))
-                                      ((cdadr pair) 'total #f))
-                                     report-commodity #f)))
-                               ;; If this is an Euro currency, create the
-                               ;; pair of appropriately exchanged amounts.
-                               (and euro-monetary
-                                    (let ((a (gnc:make-value-collector)))
-                                      (a 'add (gnc:gnc-monetary-amount euro-monetary))
-                                      (list report-commodity
-                                            (cons (cdadr pair) a)))))))
-                 ;; Find the pair's currency in reportlist. FIXME:
-                 ;; Also try the Euro here.
-                 (pair-b (assoc (car pair) reportlist)))
-
-            (cond
-             ((and (not pair-a) (not pair-b))
-              ;; If neither the currency of (car sumlist) nor of pair
-              ;; was found in reportlist then we can't resolve the
-              ;; exchange rate to this currency.
-              (unless hide-warnings?
-                (warn "gnc:resolve-unknown-comm:"
-                      "can't calculate rate for "
-                      (gnc:monetary->string
-                       (gnc:make-gnc-monetary (car pair) ((caadr pair) 'total #f)))
-                      " = "
-                      (gnc:monetary->string
-                       (gnc:make-gnc-monetary (caar sumlist) ((cdadr pair) 'total #f)))
-                      " to "
-                      (gnc:monetary->string (gnc:make-gnc-monetary report-commodity 0))))
-              (innerloop (cdr pairs) reportlist))
-
-             ((and pair-a pair-b)
-              ;; If both currencies are found then something went
-              ;; wrong inside gnc:get-exchange-totals. FIXME: Find a
-              ;; better thing to do in this case.
-              (unless hide-warnings?
-                (warn "gnc:resolve-unknown-comm:"
-                      "Oops - exchange rate ambiguity error: "
-                      (gnc:monetary->string
-                       (gnc:make-gnc-monetary (car pair) ((caadr pair) 'total #f)))
-                      " = "
-                      (gnc:monetary->string
-                       (gnc:make-gnc-monetary (caar sumlist) ((cdadr pair) 'total #f)))))
-              (innerloop (cdr pairs) reportlist))
-
-             ;; Usual case: one of pair-{a,b} was found in reportlist,
-             ;; i.e. this transaction can be resolved to
-             ;; report-commodity.
-             (pair-a
-              (innerloop (cdr pairs)
-                         (cons (list (car pair)
-                                     (make-newrate (caadr pair) (cdadr pair) pair-a))
-                               reportlist)))
-             (pair-b
-              (innerloop (cdr pairs)
-                         (cons (list (car (car sumlist))
-                                     (make-newrate (cdadr pair) (caadr pair) pair-b))
-                               reportlist))))))))))))
+  (define (total collector) (collector 'total #f))
+  (return-list<-triples
+   (gnc-resolve-unknown-comm
+    (map (match-lambda
+           ((key pairs)
+            (list key (map (match-lambda
+                             ((other (domestic . foreign))
+                              (list other (total domestic) (total foreign))))
+                           pairs))))
+         sumlist)
+    report-commodity (and hide-warnings? #t))))
 
 ;; Some thoughts: In the (and (not pair-a) (not pair-b)) case above we
 ;; will have unresolvable transaction exchange rates. But there might
@@ -439,186 +229,27 @@
 ;; amount total of 2000 GBP and a value of 2400 EUR. Returns a report-list.
 
 (define (gnc:get-exchange-totals report-commodity end-date)
-  (let ((curr-accounts (gnc-account-get-descendants-sorted
-                        (gnc-get-current-root-account))))
-
-    ;; Go through all splits and add up all value-amounts
-    ;; and share-amounts
-    (let loop ((comm-splits (gnc:get-all-commodity-splits curr-accounts end-date))
-               (sumlist (list (list report-commodity '()))))
-      (cond
-       ((null? comm-splits)
-        (gnc:resolve-unknown-comm sumlist report-commodity))
-
-       (else
-        (let* ((a (car comm-splits))
-               (txn-comm (xaccTransGetCurrency (xaccSplitGetParent a)))
-               (acc-comm (xaccAccountGetCommodity (xaccSplitGetAccount a)))
-               ;; Always use the absolute value here.
-               (share-amt (abs (xaccSplitGetAmount a)))
-               (value-amt (abs (xaccSplitGetValue a))))
-          (cond
-           ;; Without shares this is not a buy or sell; ignore it.
-           ((zero? share-amt)
-            (loop (cdr comm-splits)
-                  sumlist))
-
-           ((assoc txn-comm sumlist)
-            => (lambda (comm-list)
-                 (cond
-                  ((assoc acc-comm (cadr comm-list)) =>
-                   ;; second commodity already exists in comm-list:
-                   (lambda (pair)
-                     ((caadr pair) 'add share-amt)
-                     ((cdadr pair) 'add value-amt)
-                     (loop (cdr comm-splits)
-                           sumlist)))
-                  (else
-                   ;; if not, create a new entry in comm-list.
-                   (let ((pair (list acc-comm (cons (gnc:make-value-collector)
-                                                    (gnc:make-value-collector)))))
-                     ((caadr pair) 'add share-amt)
-                     ((cdadr pair) 'add value-amt)
-                     (loop (cdr comm-splits)
-                           (cons (list txn-comm (cons pair (cadr comm-list)))
-                                 (alist-delete txn-comm sumlist))))))))
-
-           ((assoc acc-comm sumlist)
-            => (lambda (comm-list)
-                 (cond
-                  ((assoc txn-comm (cadr comm-list)) =>
-                   ;; second commodity already exists in comm-list:
-                   (lambda (pair)
-                     ((caadr pair) 'add value-amt)
-                     ((cdadr pair) 'add share-amt)
-                     (loop (cdr comm-splits)
-                           sumlist)))
-                  (else
-                   ;; if not, create a new entry in comm-list.
-                   (let ((pair (list txn-comm (cons (gnc:make-value-collector)
-                                                    (gnc:make-value-collector)))))
-                     ((caadr pair) 'add value-amt)
-                     ((cdadr pair) 'add share-amt)
-                     (loop (cdr comm-splits)
-                           (cons (list acc-comm (cons pair (cadr comm-list)))
-                                 (alist-delete acc-comm sumlist))))))))
-
-           ;; entry doesn't exist in sumlist. create sub-alist from scratch
-           (else
-            (let ((pair (list txn-comm
-                              (cons (gnc:make-value-collector)
-                                    (gnc:make-value-collector)))))
-              ((caadr pair) 'add value-amt)
-              ((cdadr pair) 'add share-amt)
-              (loop (cdr comm-splits)
-                    (cons (list acc-comm (list pair))
-                          sumlist)))))))))))
+  (return-list<-triples
+   (gnc-get-exchange-totals (all-accounts) report-commodity end-date #f)))
 
 ;; Sum the net amounts and values in the report commodity, including booked
 ;; gains and losses, of each commodity across all accounts. Returns a
 ;; report-list.
 (define* (gnc:get-exchange-cost-totals report-commodity end-date #:key hide-warnings?)
-  (let ((curr-accounts (gnc-account-get-descendants-sorted
-                        (gnc-get-current-root-account))))
-
-    (let loop ((comm-splits (gnc:get-all-commodity-splits curr-accounts end-date))
-               (sumlist (list (list report-commodity '()))))
-      (cond
-       ((null? comm-splits)
-        (gnc:resolve-unknown-comm sumlist report-commodity #:hide-warnings? hide-warnings?))
-
-       ;; However skip splits in trading accounts as these counterbalance
-       ;; the actual value and share amounts back to zero
-       ((eqv? (xaccAccountGetType (xaccSplitGetAccount (car comm-splits)))
-              ACCT-TYPE-TRADING)
-        (loop (cdr comm-splits)
-              sumlist))
-
-       ;; Go through all splits and add up all value-amounts
-       ;; and share-amounts
-       (else
-        (let* ((a (car comm-splits))
-               (txn-comm (xaccTransGetCurrency (xaccSplitGetParent a)))
-               (acc-comm (xaccAccountGetCommodity (xaccSplitGetAccount a)))
-               (share-amt (xaccSplitGetAmount a))
-               (value-amt (xaccSplitGetValue a)))
-
-          (cond
-           ((assoc txn-comm sumlist)
-            => (lambda (comm-list)
-                 (cond
-                  ;; other commodity already exists in comm-list?
-                  ((assoc acc-comm (cadr comm-list))
-                   => (lambda (pair)
-                        ((caadr pair) 'add share-amt)
-                        ((cdadr pair) 'add value-amt)
-                        (loop (cdr comm-splits)
-                              sumlist)))
-                  ;; if not, create a new entry in comm-list.
-                  (else
-                   (let ((pair (list acc-comm (cons (gnc:make-value-collector)
-                                                    (gnc:make-value-collector)))))
-                     ((caadr pair) 'add share-amt)
-                     ((cdadr pair) 'add value-amt)
-                     (loop (cdr comm-splits)
-                           (cons (list (car comm-list) (cons pair (cadr comm-list)))
-                                 (alist-delete
-                                  (car comm-list) sumlist))))))))
-
-           ((assoc acc-comm sumlist)
-            => (lambda (comm-list)
-                 (cond
-                  ;; other commodity already exists in comm-list?
-                  ((assoc txn-comm (cadr comm-list))
-                   => (lambda (pair)
-                        ((caadr pair) 'add (- value-amt))
-                        ((cdadr pair) 'add (- share-amt))
-                        (loop (cdr comm-splits)
-                              sumlist)))
-                  (else
-                   (let ((pair (list txn-comm (cons (gnc:make-value-collector)
-                                                    (gnc:make-value-collector)))))
-                     ;; And add the balances to the comm-list entry.
-                     ((caadr pair) 'add (- value-amt))
-                     ((cdadr pair) 'add (- share-amt))
-                     (loop (cdr comm-splits)
-                           (cons (list (car comm-list) (cons pair (cadr comm-list)))
-                                 (alist-delete
-                                  (car comm-list) sumlist))))))))
-
-           (else
-            ;; no, create sub-alist from scratch
-            (let ((pair (list txn-comm (cons (gnc:make-value-collector)
-                                             (gnc:make-value-collector)))))
-              ((caadr pair) 'add (- value-amt))
-              ((cdadr pair) 'add (- share-amt))
-              ;; and add the new sub-alist to sumlist.
-              (loop (cdr comm-splits)
-                    (cons (list acc-comm (list pair)) sumlist)))))))))))
+  (return-list<-triples
+   (gnc-get-exchange-cost-totals (all-accounts) report-commodity end-date
+                                 (and hide-warnings? #t))))
 
 (define (gnc:make-exchange-alist report-commodity end-date)
   ;; This returns the alist with the actual exchange rates, i.e. the
   ;; total balances from get-exchange-totals are divided by each
   ;; other.
-  (map
-   (match-lambda
-     ((comm (domestic . foreign))
-      (list comm (abs (/ (foreign 'total #f) (domestic 'total #f))))))
-   (gnc:get-exchange-totals report-commodity end-date)))
+  (gnc-make-exchange-alist (all-accounts) report-commodity end-date))
 
 (define* (gnc:make-exchange-cost-alist report-commodity end-date #:key hide-warnings?)
-  ;; This returns the alist with the actual exchange rates, i.e. the
-  ;; total balances from get-exchange-totals are divided by each
-  ;; other.
-  (map
-   (match-lambda
-     ((comm (domestic . foreign))
-      (let ((denom (domestic 'total #f)))
-        (list comm (if (zero? denom) 0 (abs (/ (foreign 'total #f) denom)))))))
-   (gnc:get-exchange-cost-totals report-commodity end-date #:hide-warnings? hide-warnings?)))
-
-
-
+  ;; As above, using the exchange cost totals.
+  (gnc-make-exchange-cost-alist (all-accounts) report-commodity end-date
+                                (and hide-warnings? #t)))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -874,9 +505,6 @@
        ;; FIX-ME another hack to prevent report crashing when an
        ;; unimplemented source-option comes through
        gnc:exchange-by-pricedb-nearest))))
-
-
-
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

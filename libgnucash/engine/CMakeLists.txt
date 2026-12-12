@@ -56,6 +56,7 @@ set (engine_HEADERS
   gnc-budget.h
   gnc-commodity.h
   gnc-commodity.hpp
+  gnc-commodity-utils.hpp
   gnc-date.h
   gnc-datetime.hpp
   gnc-engine.h
@@ -156,6 +157,7 @@ set (engine_SOURCES
   gnc-aqbanking-templates.cpp
   gnc-budget.cpp
   gnc-commodity.cpp
+  gnc-commodity-utils.cpp
   gnc-date.cpp
   gnc-datetime.cpp
   gnc-engine.cpp
