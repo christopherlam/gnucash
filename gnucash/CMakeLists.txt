@@ -298,6 +298,7 @@ install(FILES ${ENVIRONMENT_FILE_DIR}/environment DESTINATION
 
 
 set_local_dist(gnucash_DIST_local CMakeLists.txt environment.in generate-gnc-script
+    test-cli-query.py
     ${query_sources}
     gnucash.cpp gnucash-commands.cpp gnucash-cli.cpp gnucash-core-app.cpp
     gnucash-locale-macos.mm gnucash-locale-windows.c gnucash.rc.in
