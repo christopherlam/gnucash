@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <charconv>
 #include <memory>
+#include <unordered_set>
 #include <cstdlib>
 #include <sstream>
 #ifdef GNC_QUERY_READLINE
@@ -240,10 +241,120 @@ bool matches (Object o, const Text& cmd)
            (cmd == "vouchers" && type == GNC_INVOICE_EMPL_INVOICE);
 }
 
+using Objects = std::vector<Object>;
+
+Objects all (QofBook* book, const char* type)
+{
+    Objects result;
+    if (g_str_equal (type, GNC_ID_ACCOUNT))
+        gnc_account_foreach_descendant (gnc_book_get_root_account (book),
+            [&](Account* a) { result.push_back (QOF_INSTANCE (a)); });
+    else
+        qof_collection_foreach (qof_book_get_collection (book, type),
+            [](Object o, gpointer data) { static_cast<Objects*> (data)->push_back (o); }, &result);
+    return result;
+}
+
+Objects related (QofBook* book, Object parent, const Command& c)
+{
+    Objects result;
+    std::unordered_set<Object> seen;
+    auto add = [&](Object o) {
+        if (o && g_str_equal (o->e_type, c.type) && seen.insert (o).second)
+            result.push_back (o);
+    };
+    auto type = [&](const char* id) { return g_str_equal (c.type, id); };
+    auto from_split = [&](Split* s) {
+        if (type (GNC_ID_SPLIT)) add (QOF_INSTANCE (s));
+        if (type (GNC_ID_TRANS)) add (QOF_INSTANCE (xaccSplitGetParent (s)));
+        if (type (GNC_ID_ACCOUNT)) add (QOF_INSTANCE (xaccSplitGetAccount (s)));
+        if (type (GNC_ID_LOT)) add (QOF_INSTANCE (xaccSplitGetLot (s)));
+    };
+    if (GNC_IS_ACCOUNT (parent))
+    {
+        auto a = GNC_ACCOUNT (parent);
+        if (type (GNC_ID_ACCOUNT))
+        {
+            auto children = gnc_account_get_children_sorted (a);
+            for (auto i = children; i; i = i->next) add (QOF_INSTANCE (i->data));
+            g_list_free (children);
+        }
+        else for (auto s : xaccAccountGetSplits (a)) from_split (s);
+    }
+    else if (GNC_IS_SPLIT (parent)) from_split (GNC_SPLIT (parent));
+    else if (GNC_IS_TRANS (parent) || GNC_IS_LOT (parent))
+    {
+        auto txn = GNC_IS_TRANS (parent) ? GNC_TRANS (parent) : nullptr;
+        auto lot = txn ? nullptr : GNC_LOT (parent);
+        if (type (GNC_ID_INVOICE))
+            add (QOF_INSTANCE (txn ? gncInvoiceGetInvoiceFromTxn (txn) : gncInvoiceGetInvoiceFromLot (lot)));
+        auto splits = txn ? xaccTransGetSplitList (txn) : gnc_lot_get_split_list (lot);
+        for (auto i = splits; i; i = i->next) from_split (GNC_SPLIT (i->data));
+    }
+    else if (GNC_IS_INVOICE (parent))
+    {
+        auto doc = GNC_INVOICE (parent);
+        auto lot = gncInvoiceGetPostedLot (doc);
+        add (qofOwnerGetOwner (gncInvoiceGetOwner (doc)));
+        add (QOF_INSTANCE (lot));
+        add (QOF_INSTANCE (gncInvoiceGetPostedAcc (doc)));
+        add (QOF_INSTANCE (gncInvoiceGetTerms (doc)));
+        for (auto i = gncInvoiceGetEntries (doc); i; i = i->next) add (QOF_INSTANCE (i->data));
+        if (g_str_equal (c.word, "payments") && lot)
+        {
+            for (auto i = gnc_lot_get_split_list (lot); i; i = i->next)
+            {
+                auto txn = xaccSplitGetParent (GNC_SPLIT (i->data));
+                add (QOF_INSTANCE (txn));
+                if (xaccTransGetTxnType (txn) != TXN_TYPE_LINK) continue;
+                for (auto j = xaccTransGetSplitList (txn); j; j = j->next)
+                {
+                    auto other = xaccSplitGetLot (GNC_SPLIT (j->data));
+                    if (!other || other == lot || gncInvoiceGetInvoiceFromLot (other)) continue;
+                    for (auto k = gnc_lot_get_split_list (other); k; k = k->next)
+                        from_split (GNC_SPLIT (k->data));
+                }
+            }
+        }
+        else if (auto txn = gncInvoiceGetPostedTxn (doc))
+        {
+            add (QOF_INSTANCE (txn));
+            if (type (GNC_ID_SPLIT))
+                for (auto i = xaccTransGetSplitList (txn); i; i = i->next) from_split (GNC_SPLIT (i->data));
+        }
+    }
+    else if (GNC_IS_ENTRY (parent))
+    {
+        auto e = GNC_ENTRY (parent);
+        add (QOF_INSTANCE (gncEntryGetInvoice (e)));
+        add (QOF_INSTANCE (gncEntryGetBill (e)));
+        add (QOF_INSTANCE (gncEntryGetInvAccount (e)));
+        add (QOF_INSTANCE (gncEntryGetBillAccount (e)));
+    }
+    else if (GNC_IS_OWNER (parent))
+    {
+        if (GNC_IS_JOB (parent)) add (qofOwnerGetOwner (gncJobGetOwner (GNC_JOB (parent))));
+        if (type (GNC_ID_JOB) || type (GNC_ID_INVOICE) || g_str_equal (c.word, "payments"))
+            for (auto o : all (book, c.type))
+            {
+                GncOwner tmp {};
+                const GncOwner* owner = nullptr;
+                if (GNC_IS_JOB (o)) owner = gncJobGetOwner (GNC_JOB (o));
+                if (GNC_IS_INVOICE (o)) owner = gncInvoiceGetOwner (GNC_INVOICE (o));
+                if (GNC_IS_TRANS (o) && xaccTransGetTxnType (GNC_TRANS (o)) == TXN_TYPE_PAYMENT &&
+                    gncOwnerGetOwnerFromTxn (GNC_TRANS (o), &tmp)) owner = &tmp;
+                if (owner && (qofOwnerGetOwner (owner) == parent ||
+                              qofOwnerGetOwner (gncOwnerGetEndOwner (owner)) == parent)) add (o);
+            }
+    }
+    return result;
+}
+
 struct Shell
 {
     QofBook* book;
     std::vector<Row> rows {};
+    Text path = "gnc";
 
     Row selected (const Text& s) const
     {
@@ -265,7 +376,7 @@ struct Shell
         if (cmd == "help" || cmd == "?")
         {
             for (const auto& c : commands) std::cout << c.alias << '\t' << c.word << '\n';
-            std::cout << "sh show N    k slots N    q quit\n";
+            std::cout << "collection [@N] [text]    sh show N    k slots N    q quit\n";
             return true;
         }
         if (cmd == "sh" || cmd == "show") { print (selected (text), true); return true; }
@@ -278,10 +389,31 @@ struct Shell
                                [&](auto& x) { return cmd == x.word || cmd == x.alias; });
         if (c == std::end (commands)) throw Error ("Unknown command. Try ?");
         cmd = c->word;
+        Object parent = nullptr;
+        Text text_ref;
+        if (!text.empty () && text.front () == '@')
+        {
+            std::istringstream ref (text.substr (1));
+            ref >> text_ref;
+            parent = selected (text_ref).object;
+            text.clear ();
+            std::getline (ref >> std::ws, text);
+        }
+        if (text.size () >= 2 && text.front () == '"' && text.back () == '"')
+            text = text.substr (1, text.size () - 2);
         auto needle = take (g_utf8_casefold (text.c_str (), -1));
-        std::vector<Object> objects;
-        qof_collection_foreach (qof_book_get_collection (book, c->type),
-            [](Object o, gpointer data) { static_cast<std::vector<Object>*> (data)->push_back (o); }, &objects);
+        auto objects = parent ? related (book, parent, *c) : all (book, c->type);
+        if (parent)
+        {
+            auto name = label (parent);
+            if (GNC_IS_ACCOUNT (parent)) name = clean (xaccAccountGetName (GNC_ACCOUNT (parent)));
+            if (GNC_IS_INVOICE (parent)) name = clean (gncInvoiceGetID (GNC_INVOICE (parent)));
+            if (name.empty ()) name = text_ref;
+            path += ":" + name;
+        }
+        else path = "gnc";
+        path += "/";
+        path += c->alias;
         rows.clear ();
         for (auto o : objects)
         {
@@ -290,10 +422,16 @@ struct Shell
                 continue;
             rows.push_back ({o, posted (o)});
         }
-        std::sort (rows.begin (), rows.end (), [](Row a, Row b) {
-            if (a.day != b.day) return a.day > b.day;
-            return guid_compare (qof_instance_get_guid (a.object), qof_instance_get_guid (b.object)) < 0;
-        });
+        if (g_str_equal (c->type, GNC_ID_TRANS) || g_str_equal (c->type, GNC_ID_SPLIT) ||
+            g_str_equal (c->type, GNC_ID_INVOICE))
+            std::sort (rows.begin (), rows.end (), [](Row a, Row b) {
+                if (a.day != b.day)
+                {
+                    if (!a.day || !b.day) return b.day == 0; // Drafts last.
+                    return a.day < b.day;
+                }
+                return guid_compare (qof_instance_get_guid (a.object), qof_instance_get_guid (b.object)) < 0;
+            });
         size_t n = 0;
         for (auto row : rows) { std::cout << ++n << '\t'; print (row); }
         if (rows.empty ()) std::cout << "(empty)\n";
@@ -337,14 +475,14 @@ try
 #ifdef GNC_QUERY_READLINE
             if (interactive)
             {
-                std::unique_ptr<char, decltype (&std::free)> input {readline ("gnc> "), std::free};
+                std::unique_ptr<char, decltype (&std::free)> input {readline ((shell.path + "> ").c_str ()), std::free};
                 if (!input) break;
                 line = input.get ();
                 if (!line.empty ()) add_history (input.get ());
             }
             else
 #else
-            if (interactive) std::cerr << "gnc> ";
+            if (interactive) std::cerr << shell.path << "> ";
 #endif
             if (!std::getline (std::cin, line))
                 break;
