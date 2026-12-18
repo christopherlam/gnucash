@@ -29,6 +29,7 @@
 #endif
 #include <qof.h>
 #include <gnc-session.h>
+#include <gnc-ui-util.h>
 #include <iostream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -105,6 +106,22 @@ Text number (gnc_numeric n) { return take (gnc_numeric_to_string (n)); }
 Text account (Account* a) { return a ? clean (take (gnc_account_get_full_name (a)).c_str ()) : ""; }
 Text currency (gnc_commodity* c) { return c ? clean (gnc_commodity_get_mnemonic (c)) : ""; }
 
+// Copy the static print buffer immediately. Use explicit commodity codes
+// so that e.g. AUD and USD remain distinguishable in the same transaction.
+Text formatted (gnc_numeric n, GNCPrintAmountInfo info)
+{
+    auto text = clean (xaccPrintAmount (n, info));
+    if (info.commodity) text += " " + clean (gnc_commodity_get_mnemonic (info.commodity));
+    return text;
+}
+
+void print_amounts (Split* s)
+{
+    auto c = xaccTransGetCurrency (xaccSplitGetParent (s));
+    std::cout << "Amount " << formatted (xaccSplitGetAmount (s), gnc_split_amount_print_info (s, FALSE))
+              << "\tValue " << formatted (xaccSplitGetValue (s), gnc_commodity_print_info (c, FALSE));
+}
+
 GncOwner owner_of (Object o)
 {
     GncOwner owner {};
@@ -169,24 +186,32 @@ void print (Row row, bool detail = false)
     if (GNC_IS_SPLIT (o))
     {
         auto s = GNC_SPLIT (o);
-        auto t = xaccSplitGetParent (s);
-        std::cout << clean (xaccTransGetDescription (t)) << '\t' << account (xaccSplitGetAccount (s))
-                  << '\t' << number (xaccSplitGetAmount (s)) << '\t' << label (o);
-        if (detail) std::cout << "\n  Value " << number (xaccSplitGetValue (s))
-                              << " " << currency (xaccTransGetCurrency (t))
-                              << "  Reconcile " << xaccSplitGetReconcile (s);
+        std::cout << clean (xaccTransGetDescription (xaccSplitGetParent (s))) << '\t'
+                  << account (xaccSplitGetAccount (s)) << '\t';
+        if (detail)
+        {
+            print_amounts (s);
+            std::cout << "\tReconcile " << xaccSplitGetReconcile (s);
+        }
+        else std::cout << number (xaccSplitGetAmount (s));
+        std::cout << '\t' << label (o);
     }
     else std::cout << label (o);
     if (GNC_IS_INVOICE (o))
     {
         auto doc = GNC_INVOICE (o);
-        std::cout << '\t' << number (gncInvoiceGetTotal (doc)) << " "
-                  << currency (gncInvoiceGetCurrency (doc));
+        auto c = gncInvoiceGetCurrency (doc);
+        auto money = [c](gnc_numeric n) { return formatted (n, gnc_commodity_print_info (c, FALSE)); };
+        auto total = gncInvoiceGetTotal (doc);
+        std::cout << '\t' << (detail ? money (total) : number (total) + " " + currency (c));
         if (auto lot = gncInvoiceGetPostedLot (doc))
-            std::cout << "\tOutstanding " << number (gnc_numeric_abs (gnc_lot_get_balance (lot)));
+        {
+            auto due = gnc_numeric_abs (gnc_lot_get_balance (lot));
+            std::cout << "\tOutstanding " << (detail ? money (due) : number (due));
+        }
         if (detail)
         {
-            std::cout << "\n  Tax " << number (gncInvoiceGetTotalTax (doc))
+            std::cout << "\n  Tax " << money (gncInvoiceGetTotalTax (doc))
                       << "  " << clean (gncInvoiceGetNotes (doc));
             for (auto i = gncInvoiceGetEntries (doc); i; i = i->next)
                 std::cout << "\n  " << label (QOF_INSTANCE (i->data));
@@ -195,11 +220,16 @@ void print (Row row, bool detail = false)
     if (GNC_IS_ENTRY (o))
     {
         auto e = GNC_ENTRY (o);
-        std::cout << "\tQty " << number (gncEntryGetQuantity (e));
+        auto qty = gncEntryGetQuantity (e);
+        std::cout << "\tQty " << (detail ? formatted (qty, gnc_default_share_print_info ()) : number (qty));
+        auto price = [detail](GncInvoice* doc, gnc_numeric n) {
+            if (!detail || !doc) return number (n);
+            return formatted (n, gnc_commodity_print_info (gncInvoiceGetCurrency (doc), FALSE));
+        };
         if (auto a = gncEntryGetInvAccount (e))
-            std::cout << '\t' << account (a) << " " << number (gncEntryGetInvPrice (e));
+            std::cout << '\t' << account (a) << " " << price (gncEntryGetInvoice (e), gncEntryGetInvPrice (e));
         if (auto a = gncEntryGetBillAccount (e))
-            std::cout << '\t' << account (a) << " " << number (gncEntryGetBillPrice (e));
+            std::cout << '\t' << account (a) << " " << price (gncEntryGetBill (e), gncEntryGetBillPrice (e));
     }
     if (detail)
     {
@@ -207,13 +237,17 @@ void print (Row row, bool detail = false)
             for (auto i = xaccTransGetSplitList (GNC_TRANS (o)); i; i = i->next)
             {
                 auto s = GNC_SPLIT (i->data);
-                std::cout << "\n  " << account (xaccSplitGetAccount (s)) << '\t'
-                          << number (xaccSplitGetValue (s)) << '\t' << clean (xaccSplitGetMemo (s));
+                std::cout << "\n  " << account (xaccSplitGetAccount (s)) << '\t';
+                print_amounts (s);
+                std::cout << '\t' << clean (xaccSplitGetMemo (s));
             }
-        if (GNC_IS_ACCOUNT (o))
-            std::cout << "\n  Balance " << number (xaccAccountGetBalance (GNC_ACCOUNT (o)));
-        if (GNC_IS_LOT (o))
-            std::cout << "\n  Balance " << number (gnc_lot_get_balance (GNC_LOT (o)));
+        if (GNC_IS_ACCOUNT (o) || GNC_IS_LOT (o))
+        {
+            auto lot = GNC_IS_LOT (o) ? GNC_LOT (o) : nullptr;
+            auto a = lot ? gnc_lot_get_account (lot) : GNC_ACCOUNT (o);
+            auto balance = lot ? gnc_lot_get_balance (lot) : xaccAccountGetBalance (a);
+            std::cout << "\n  Balance " << formatted (balance, gnc_account_print_info (a, FALSE));
+        }
         auto owner = owner_of (o);
         if (gncOwnerIsValid (&owner))
         {
